@@ -22,8 +22,6 @@ BASE = f"airport_weather/{STATION.lower()}"
 AVAIL = f"{BASE}/availability"
 STATE = f"{BASE}/state"
 UID = f"airport_weather_{STATION.lower()}"
-CONDITIONS = ["sunny", "partlycloudy", "cloudy", "fog", "rainy", "pouring", "lightning", "lightning-rainy",
-              "snowy", "snowy-rainy", "hail"]
 OKTA_PCT = {"SKC": 0, "CLR": 0, "NSC": 0, "NCD": 0, "CAVOK": 0, "FEW": 19, "SCT": 44, "BKN": 75, "OVC": 100,
             "OVX": 100, "VV": 100}
 
@@ -45,28 +43,103 @@ def supervisor(path, data=None):
 
 
 # ---------------------------------------------------------------- METAR -> HA
-def condition(m):
-    """HA condition, day form (sunny at night means clear)."""
-    wx = (m.get("wxString") or "").upper()
-    heavy = "+" in wx
-    if "TS" in wx:
-        if "GR" in wx or "GS" in wx:
-            return "hail"
-        return "lightning-rainy" if any(p in wx for p in ("RA", "DZ", "SH")) else "lightning"
-    if "GR" in wx or "GS" in wx:
-        return "hail"
-    if "SN" in wx:
-        return "snowy-rainy" if "RA" in wx else "snowy"
-    if any(p in wx for p in ("RA", "DZ", "SH")):
-        return "pouring" if heavy and "RA" in wx else "rainy"
-    if "FG" in wx:
-        return "fog"
+# Google Weather is the master vocabulary (user, 2026-11-30): Hybrid Weather falls back to Google, so an observed
+# condition must mean what Google's would. A METAR is mapped to the Google WeatherCondition type a forecaster would
+# give it, then through HA's own google_weather table (copied verbatim below, HA 2026.8). Consequences, by design:
+# Google has no fog/mist/haze/dust type (sky decides; the visibility sensor still shows it), no dry thunder (any TS =
+# lightning-rainy), and FEW clouds = MOSTLY_CLEAR = partlycloudy, exactly as Google shows it.
+GOOGLE_TO_HA = {
+    "CLEAR": "sunny", "MOSTLY_CLEAR": "partlycloudy", "PARTLY_CLOUDY": "partlycloudy",
+    "MOSTLY_CLOUDY": "cloudy", "CLOUDY": "cloudy", "WINDY": "windy", "WIND_AND_RAIN": "rainy",
+    "LIGHT_RAIN_SHOWERS": "rainy", "CHANCE_OF_SHOWERS": "rainy", "SCATTERED_SHOWERS": "rainy", "RAIN_SHOWERS": "rainy",
+    "HEAVY_RAIN_SHOWERS": "pouring", "LIGHT_TO_MODERATE_RAIN": "rainy", "MODERATE_TO_HEAVY_RAIN": "pouring",
+    "RAIN": "rainy", "LIGHT_RAIN": "rainy", "HEAVY_RAIN": "pouring", "RAIN_PERIODICALLY_HEAVY": "pouring",
+    "LIGHT_SNOW_SHOWERS": "snowy", "CHANCE_OF_SNOW_SHOWERS": "snowy", "SCATTERED_SNOW_SHOWERS": "snowy",
+    "SNOW_SHOWERS": "snowy", "HEAVY_SNOW_SHOWERS": "snowy", "LIGHT_TO_MODERATE_SNOW": "snowy",
+    "MODERATE_TO_HEAVY_SNOW": "snowy", "SNOW": "snowy", "LIGHT_SNOW": "snowy", "HEAVY_SNOW": "snowy",
+    "SNOWSTORM": "snowy", "SNOW_PERIODICALLY_HEAVY": "snowy", "HEAVY_SNOW_STORM": "snowy", "BLOWING_SNOW": "snowy",
+    "RAIN_AND_SNOW": "snowy-rainy", "HAIL": "hail", "HAIL_SHOWERS": "hail",
+    "THUNDERSTORM": "lightning-rainy", "THUNDERSHOWER": "lightning-rainy", "LIGHT_THUNDERSTORM_RAIN": "lightning-rainy",
+    "SCATTERED_THUNDERSTORMS": "lightning-rainy", "HEAVY_THUNDERSTORM": "lightning-rainy",
+}
+CONDITIONS = sorted(set(GOOGLE_TO_HA.values()))
+RAIN = {"RA", "DZ", "UP"}            # liquid (UP = unknown precipitation, automated stations)
+FROZEN = {"SN", "SG", "IC"}           # snow, snow grains, ice crystals
+WINDY_KT = 17      # NWS "windy": sustained 20 mph (32 km/h) or more, or
+GUST_KT = 26       # gusts of 30 mph (48 km/h) or more
+
+
+def wx_groups(s):
+    """METAR present-weather groups -> [(intensity, vicinity, {2-letter codes})]: '-RA BR VCSH' -> 3 groups."""
+    out = []
+    for tok in (s or "").upper().split():
+        inten = tok[0] if tok[:1] in "+-" else ""
+        tok = tok.lstrip("+-")
+        vc = tok.startswith("VC")
+        tok = tok[2:] if vc else tok
+        out.append((inten, vc, {tok[i:i + 2] for i in range(0, len(tok), 2)}))
+    return out
+
+
+def google_type(m):
+    """METAR -> Google WeatherCondition type. Order: hail, thunder, snow, rain, wind, then the sky."""
+    g = wx_groups(m.get("wxString"))
+    here = [(i, c) for i, vc, c in g if not vc]
+    codes = set().union(*(c for _, c in here)) if here else set()
+    near = set().union(*(c for _, vc, c in g if vc)) if g else set()
+    wet = [i for i, c in here if c & (RAIN | FROZEN | {"SH", "TS", "GR", "GS", "PL"})]   # intensity = falling groups only
+    heavy = "+" in wet                                    # ("-RA BR" is light rain: BR carries no sign)
+    light = bool(wet) and all(i == "-" for i in wet)
+    windy = (m.get("wspd") or 0) >= WINDY_KT or (m.get("wgst") or 0) >= GUST_KT
+    if codes & {"GR", "GS", "PL"}:                       # hail, small hail, ice pellets (Google has no pellets)
+        return "HAIL_SHOWERS" if "SH" in codes else "HAIL"
+    if "TS" in codes or "FC" in codes:                   # FC (funnel cloud) only comes with storms
+        if heavy or "FC" in codes:
+            return "HEAVY_THUNDERSTORM"
+        if light:
+            return "LIGHT_THUNDERSTORM_RAIN"
+        return "THUNDERSHOWER" if "SH" in codes else "THUNDERSTORM"
+    if "TS" in near:                                     # thunder in the vicinity (8-16 km; home is 9 km from HAL)
+        return "SCATTERED_THUNDERSTORMS"
+    if codes & FROZEN:
+        if codes & RAIN or "FZ" in codes:
+            return "RAIN_AND_SNOW"
+        if "BL" in codes or "DR" in codes:
+            return "BLOWING_SNOW"
+        if "SH" in codes:
+            return "HEAVY_SNOW_SHOWERS" if heavy else "LIGHT_SNOW_SHOWERS" if light else "SNOW_SHOWERS"
+        return "HEAVY_SNOW" if heavy else "LIGHT_SNOW" if light else "SNOW"
+    if codes & RAIN or "SH" in codes:
+        if "FZ" in codes:                                # freezing rain/drizzle: Google's nearest is rain-and-snow
+            return "RAIN_AND_SNOW"
+        if windy:
+            return "WIND_AND_RAIN"
+        if "SH" in codes:
+            return "HEAVY_RAIN_SHOWERS" if heavy else "LIGHT_RAIN_SHOWERS" if light else "RAIN_SHOWERS"
+        if codes & RAIN == {"DZ"}:                       # drizzle is light rain, whatever its intensity sign
+            return "LIGHT_RAIN"
+        return "HEAVY_RAIN" if heavy else "LIGHT_RAIN" if light else "RAIN"
+    if "SH" in near:
+        return "SCATTERED_SHOWERS"
+    # squall, dust/sand storm, dust whirls, blowing dust/sand/spray, or a strong wind with nothing falling
+    if windy or codes & {"SQ", "SS", "DS", "PO", "BL"}:
+        return "WINDY"
+    # sky: Google's own five steps; fog (FG) or an obscured sky (VV) hides it = CLOUDY. Mist/haze don't change it.
     pct = cloud_pct(m)
+    if "FG" in codes and not codes & {"MI", "BC", "PR"} or pct >= 100:
+        return "CLOUDY"            # OVC / VV / fog
     if pct >= 75:
-        return "cloudy"
+        return "MOSTLY_CLOUDY"     # BKN
     if pct >= 44:
-        return "partlycloudy"
-    return "sunny"   # clear / FEW
+        return "PARTLY_CLOUDY"     # SCT
+    if pct > 0:
+        return "MOSTLY_CLEAR"      # FEW
+    return "CLEAR"
+
+
+def condition(m):
+    """HA condition, day form (sunny at night means clear; Hybrid Weather flips it after sunset, as google_weather does)."""
+    return GOOGLE_TO_HA[google_type(m)]
 
 
 def cloud_pct(m):
@@ -98,6 +171,7 @@ def payload(m):
     wdir = m.get("wdir")
     return {
         "condition": condition(m),
+        "google_type": google_type(m),
         "cloud_coverage": cloud_pct(m),
         "temperature": m.get("temp"),
         "dew_point": m.get("dewp"),
@@ -120,7 +194,7 @@ SENSORS = [
     # key, name, unit, device_class, state_class, icon, extra
     ("condition", "Condition", None, "enum", None, "mdi:weather-partly-cloudy",
      {"options": CONDITIONS, "json_attributes_topic": STATE,
-      "json_attributes_template": "{{ {'raw': value_json.raw, 'weather': value_json.weather, "
+      "json_attributes_template": "{{ {'raw': value_json.raw, 'weather': value_json.weather, 'google_type': value_json.google_type, "
                                   "'clouds': value_json.clouds, 'station': value_json.station} | tojson }}"}),
     ("cloud_coverage", "Cloud coverage", "%", None, "measurement", "mdi:cloud-percent", {}),
     ("temperature", "Temperature", "°C", "temperature", "measurement", None, {}),
@@ -168,7 +242,7 @@ def metar_loop(c):
                 p = payload(data[0])
                 c.publish(STATE, json.dumps(p), qos=1, retain=True)
                 if p["raw"] != last:
-                    log("METAR", p["raw"], "->", p["condition"])
+                    log("METAR", p["raw"], "->", p["google_type"], "->", p["condition"])
                     last = p["raw"]
             else:
                 log("no METAR returned for", STATION)
