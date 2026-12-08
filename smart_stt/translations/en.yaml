@@ -1,0 +1,20 @@
+configuration:
+  primary_uri:
+    name: Primary server
+    description: Wyoming speech-to-text server used whenever it works.
+  fallback_uri:
+    name: Fallback server
+    description: Wyoming speech-to-text server used while the primary is failing, slow or busy.
+  languages:
+    name: Languages
+    description: Languages offered in pipelines. The first one is the default.
+  hedge_seconds:
+    name: Patience
+    description: Seconds to wait for the primary after you stop talking before the fallback starts too.
+  retry_seconds:
+    name: First retry
+    description: After a failure the primary rests this long, then the next command tries it again. Doubles per failure in a row.
+  retry_max_seconds:
+    name: Longest rest
+  debug:
+    name: Debug logging
